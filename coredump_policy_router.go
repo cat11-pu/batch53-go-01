@@ -4,12 +4,12 @@
 package task
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"sync"
 	"time"
 )
-
-// errNotImplemented marks behaviour that still needs to be written.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the router.
 var (
@@ -109,43 +109,339 @@ type Stats struct {
 	Dropped  int
 }
 
+type ruleKey struct {
+	uid    uint32
+	cgroup string
+}
+
+type instanceKey struct {
+	pid       uint32
+	startTime uint64
+}
+
 // Router owns the rules and the quotas.
 type Router struct {
-	cfg Config
+	mu sync.Mutex
+
+	cfg    Config
+	rules  []Rule
+	closed bool
+
+	instances map[instanceKey]struct{}
+	usage     map[uint32]int64
+	throttle  map[uint32]time.Time
+	dedupe    map[string][]time.Time
+	stats     Stats
 }
 
 // NewRouter builds a router with the given bounds.
-func NewRouter(cfg Config) *Router { return &Router{cfg: cfg} }
+func NewRouter(cfg Config) *Router {
+	return &Router{
+		cfg:       cfg,
+		instances: make(map[instanceKey]struct{}),
+		usage:     make(map[uint32]int64),
+		throttle:  make(map[uint32]time.Time),
+		dedupe:    make(map[string][]time.Time),
+	}
+}
 
 // Policy replaces the whole rule set, all or nothing.
-func (r *Router) Policy(rules []Rule) error { return errNotImplemented }
+func (r *Router) Policy(rules []Rule) error {
+	seen := make(map[ruleKey]struct{}, len(rules))
+	for _, rule := range rules {
+		switch rule.Kind {
+		case RouteFile:
+			if rule.Path == "" {
+				return ErrBadRule
+			}
+		case RoutePipe, RouteNone:
+		default:
+			return ErrBadRule
+		}
+		if rule.UID == 0 && rule.Cgroup == "" {
+			return ErrBadRule
+		}
+		key := ruleKey{uid: rule.UID, cgroup: rule.Cgroup}
+		if _, ok := seen[key]; ok {
+			return ErrDuplicateRule
+		}
+		seen[key] = struct{}{}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return ErrClosed
+	}
+	r.rules = append([]Rule(nil), rules...)
+	return nil
+}
 
 // Decide picks the destination for one crashed process.
-func (r *Router) Decide(req DumpRequest) (Route, error) { return Route{}, errNotImplemented }
+func (r *Router) Decide(req DumpRequest) (Route, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return Route{}, ErrClosed
+	}
+	return r.decideLocked(req)
+}
+
+func (r *Router) decideLocked(req DumpRequest) (Route, error) {
+	if req.Privileged {
+		return Route{Kind: RouteNone, Reason: ReasonPrivileged}, nil
+	}
+	for _, rule := range r.rules {
+		if rule.UID != 0 && rule.UID == req.UID {
+			return Route{Kind: rule.Kind, Path: rule.Path, Reason: ReasonUIDRule}, nil
+		}
+	}
+	for _, rule := range r.rules {
+		if rule.Cgroup != "" && rule.Cgroup == req.Cgroup {
+			return Route{Kind: rule.Kind, Path: rule.Path, Reason: ReasonCgroupRule}, nil
+		}
+	}
+	if r.cfg.DefaultPath == "" {
+		return Route{}, ErrNoRoute
+	}
+	return Route{Kind: RouteFile, Path: r.cfg.DefaultPath, Reason: ReasonDefault}, nil
+}
 
 // OpenWriter opens the destination of one dump.
-func (r *Router) OpenWriter(route Route) (Writer, error) { return nil, errNotImplemented }
+func (r *Router) OpenWriter(route Route) (Writer, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, ErrClosed
+	}
+	switch route.Kind {
+	case RouteNone:
+		return nil, ErrRouteDisabled
+	case RouteFile:
+		if route.Path == "" {
+			return nil, ErrBadRoute
+		}
+	case RoutePipe:
+	default:
+		return nil, ErrBadRoute
+	}
+	return &dumpWriter{}, nil
+}
 
 // Throttle records one dump attempt and rejects a second one inside the window.
-func (r *Router) Throttle(pid uint32, at time.Time) error { return errNotImplemented }
+func (r *Router) Throttle(pid uint32, at time.Time) error {
+	if pid == 0 {
+		return ErrBadRequest
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return ErrClosed
+	}
+	if r.cfg.ThrottleWindow <= 0 {
+		return nil
+	}
+	if last, ok := r.throttle[pid]; ok {
+		if at.Sub(last) < r.cfg.ThrottleWindow {
+			return ErrThrottled
+		}
+	}
+	r.throttle[pid] = at
+	return nil
+}
 
 // Dedupe reports whether one binary must be skipped inside the dedupe window.
-func (r *Router) Dedupe(digest string, at time.Time) (bool, error) { return false, errNotImplemented }
+func (r *Router) Dedupe(digest string, at time.Time) (bool, error) {
+	if digest == "" {
+		return false, ErrBadDigest
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false, ErrClosed
+	}
+
+	records := r.dedupe[digest]
+	kept := records[:0]
+	for _, seenAt := range records {
+		if at.Sub(seenAt) >= r.cfg.DedupeWindow {
+			continue
+		}
+		kept = append(kept, seenAt)
+	}
+	if len(kept) >= r.cfg.MaxCopies {
+		r.dedupe[digest] = kept
+		r.stats.Dropped++
+		return true, nil
+	}
+	r.dedupe[digest] = append(kept, at)
+	return false, nil
+}
 
 // Record charges one handled dump against the quotas.
-func (r *Router) Record(req DumpRequest, size int64) error { return errNotImplemented }
+func (r *Router) Record(req DumpRequest, size int64) error {
+	if req.PID == 0 {
+		return ErrBadRequest
+	}
+	if size <= 0 {
+		return ErrBadSize
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return ErrClosed
+	}
+
+	key := instanceKey{pid: req.PID, startTime: req.StartTime}
+	if _, ok := r.instances[key]; ok {
+		return ErrDuplicateRequest
+	}
+	used := r.usage[req.PID]
+	if exceedsLimit(used, size, r.cfg.MaxPerProcess) {
+		r.stats.Rejected++
+		return ErrQuotaExceeded
+	}
+	if exceedsLimit(r.stats.Bytes, size, r.cfg.MaxGlobal) {
+		r.stats.Rejected++
+		return ErrGlobalQuota
+	}
+
+	r.instances[key] = struct{}{}
+	r.usage[req.PID] = used + size
+	r.stats.Bytes += size
+	r.stats.Requests++
+	return nil
+}
+
+func exceedsLimit(used, size, limit int64) bool {
+	if limit <= 0 || used > limit {
+		return true
+	}
+	return size > limit-used
+}
 
 // Explain reports how one request would be routed without charging anything.
-func (r *Router) Explain(req DumpRequest) string { return "" }
+func (r *Router) Explain(req DumpRequest) string {
+	r.mu.Lock()
+	route, err := r.decideLocked(req)
+	r.mu.Unlock()
+
+	if err != nil {
+		return fmt.Sprintf("pid=%d signal=%d route=none error=%v", req.PID, req.Signal, err)
+	}
+	if route.Path == "" {
+		return fmt.Sprintf("pid=%d signal=%d route=%s reason=%s", req.PID, req.Signal, route.Kind, route.Reason)
+	}
+	return fmt.Sprintf("pid=%d signal=%d route=%s path=%s reason=%s", req.PID, req.Signal, route.Kind, route.Path, route.Reason)
+}
 
 // Usage reports the bytes recorded for one process.
-func (r *Router) Usage(pid uint32) int64 { return 0 }
+func (r *Router) Usage(pid uint32) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.usage[pid]
+}
 
 // Stats reports the counters.
-func (r *Router) Stats() Stats { return Stats{} }
+func (r *Router) Stats() Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
 
 // Reset clears rules, quotas, windows and counters.
-func (r *Router) Reset() error { return errNotImplemented }
+func (r *Router) Reset() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return ErrClosed
+	}
+	r.rules = nil
+	r.instances = make(map[instanceKey]struct{})
+	r.usage = make(map[uint32]int64)
+	r.throttle = make(map[uint32]time.Time)
+	r.dedupe = make(map[string][]time.Time)
+	r.stats = Stats{}
+	return nil
+}
 
 // Close seals the router against further changes.
-func (r *Router) Close() error { return errNotImplemented }
+func (r *Router) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	return nil
+}
+
+type dumpWriter struct {
+	mu            sync.Mutex
+	buf           []byte
+	headerWritten bool
+	closed        bool
+}
+
+func (w *dumpWriter) WriteHeader(h Header) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrWriterClosed
+	}
+	if w.headerWritten {
+		return ErrBadRequest
+	}
+
+	header := make([]byte, 20)
+	binary.BigEndian.PutUint32(header[0:4], h.PID)
+	binary.BigEndian.PutUint32(header[4:8], h.UID)
+	binary.BigEndian.PutUint32(header[8:12], uint32(h.Signal))
+	binary.BigEndian.PutUint64(header[12:20], uint64(h.At.UnixNano()))
+	w.buf = append(w.buf, header...)
+	w.headerWritten = true
+	return nil
+}
+
+func (w *dumpWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, ErrWriterClosed
+	}
+	if !w.headerWritten {
+		return 0, ErrHeaderMissing
+	}
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
+func (w *dumpWriter) Commit() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrWriterClosed
+	}
+	if !w.headerWritten {
+		return ErrHeaderMissing
+	}
+	w.closed = true
+	return nil
+}
+
+func (w *dumpWriter) Abort() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrWriterClosed
+	}
+	w.closed = true
+	w.buf = nil
+	return nil
+}
+
+func (w *dumpWriter) Bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.buf...)
+}
