@@ -1,0 +1,3 @@
+module gsb/batch53-go-game-b-14
+
+go 1.23
